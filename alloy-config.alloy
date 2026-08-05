@@ -1,0 +1,195 @@
+// Pipeline:
+// OTLP receive -> memory limit -> resource defaults -> PII redact
+//   -> (logs) Loki label policy -> batch -> Loki
+//   -> (metrics) batch -> Mimir
+//   -> (traces) batch -> tail sampling -> Tempo
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    logs    = [otelcol.processor.memory_limiter.default.input]
+    metrics = [otelcol.processor.memory_limiter.default.input]
+    traces  = [otelcol.processor.memory_limiter.default.input]
+  }
+}
+
+otelcol.processor.memory_limiter "default" {
+  check_interval = "1s"
+  limit          = "512MiB"
+  spike_limit    = "128MiB"
+
+  output {
+    logs    = [otelcol.processor.transform.defaults.input]
+    metrics = [otelcol.processor.transform.defaults.input]
+    traces  = [otelcol.processor.transform.defaults.input]
+  }
+}
+
+otelcol.processor.transform "defaults" {
+  error_mode = "ignore"
+
+  trace_statements {
+    context = "resource"
+    statements = [
+      `set(resource.attributes["deployment.environment"], "local") where resource.attributes["deployment.environment"] == nil`,
+      `set(resource.attributes["service.name"], "unknown_service") where resource.attributes["service.name"] == nil`,
+    ]
+  }
+
+  metric_statements {
+    context = "resource"
+    statements = [
+      `set(resource.attributes["deployment.environment"], "local") where resource.attributes["deployment.environment"] == nil`,
+      `set(resource.attributes["service.name"], "unknown_service") where resource.attributes["service.name"] == nil`,
+    ]
+  }
+
+  log_statements {
+    context = "resource"
+    statements = [
+      `set(resource.attributes["deployment.environment"], "local") where resource.attributes["deployment.environment"] == nil`,
+      `set(resource.attributes["service.name"], "unknown_service") where resource.attributes["service.name"] == nil`,
+    ]
+  }
+
+  output {
+    logs    = [otelcol.processor.transform.redact.input]
+    metrics = [otelcol.processor.batch.default.input]
+    traces  = [otelcol.processor.transform.redact.input]
+  }
+}
+
+otelcol.processor.transform "redact" {
+  error_mode = "ignore"
+
+  trace_statements {
+    context = "span"
+    statements = [
+      `delete_key(attributes, "http.request.header.authorization")`,
+      `delete_key(attributes, "http.request.header.cookie")`,
+      `delete_key(attributes, "http.request.header.x-api-key")`,
+      `replace_pattern(attributes["http.url"], "(?i)(password|passwd|token|secret|api[_-]?key)=[^&]*", "$1=REDACTED")`,
+      `replace_pattern(attributes["url.query"], "(?i)(password|passwd|token|secret|api[_-]?key)=[^&]*", "$1=REDACTED")`,
+    ]
+  }
+
+  log_statements {
+    context = "log"
+    statements = [
+      `delete_key(attributes, "password")`,
+      `delete_key(attributes, "passwd")`,
+      `delete_key(attributes, "secret")`,
+      `delete_key(attributes, "token")`,
+      `delete_key(attributes, "api_key")`,
+      `delete_key(attributes, "authorization")`,
+      `replace_all_patterns(attributes, "value", "(?i)(password|passwd|token|secret|api[_-]?key)\\s*[:=]\\s*\\S+", "$1=REDACTED")`,
+      `replace_pattern(body, "(?i)(password|passwd|token|secret|api[_-]?key)\\s*[:=]\\s*\\S+", "$1=REDACTED")`,
+    ]
+  }
+
+  output {
+    logs   = [otelcol.processor.attributes.loki_labels.input]
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+// Keep Loki stream cardinality low: only service/environment/severity as labels.
+// High-cardinality fields (trace_id, user_id, pod_name) stay in the log body.
+otelcol.processor.attributes "loki_labels" {
+  action {
+    key    = "loki.resource.labels"
+    action = "insert"
+    value  = "service.name, deployment.environment"
+  }
+
+  action {
+    key    = "loki.attribute.labels"
+    action = "insert"
+    value  = "severity"
+  }
+
+  output {
+    logs = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  timeout         = "2s"
+  send_batch_size = 1024
+
+  output {
+    logs    = [otelcol.exporter.loki.default.input]
+    metrics = [otelcol.exporter.prometheus.default.input]
+    traces  = [otelcol.processor.tail_sampling.default.input]
+  }
+}
+
+// Keep 100% of errors and slow traces; sample the rest at 5%.
+otelcol.processor.tail_sampling "default" {
+  decision_wait = "5s"
+
+  policy {
+    name = "errors"
+    type = "status_code"
+    status_code {
+      status_codes = ["ERROR"]
+    }
+  }
+
+  policy {
+    name = "slow-requests"
+    type = "latency"
+    latency {
+      threshold_ms = 500
+    }
+  }
+
+  policy {
+    name = "baseline"
+    type = "probabilistic"
+    probabilistic {
+      sampling_percentage = 5
+    }
+  }
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.loki "default" {
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+otelcol.exporter.prometheus "default" {
+  forward_to = [prometheus.remote_write.mimir.receiver]
+}
+
+prometheus.remote_write "mimir" {
+  endpoint {
+    url = "http://mimir:9009/api/v1/push"
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+
+    tls {
+      insecure = true
+    }
+  }
+}

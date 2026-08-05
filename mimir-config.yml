@@ -1,0 +1,52 @@
+# Local single-process Mimir. Not for multi-node production.
+multitenancy_enabled: false
+
+server:
+  http_listen_port: 9009
+  grpc_listen_port: 9095
+  log_level: info
+
+distributor:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: memberlist
+
+ingester:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: memberlist
+    replication_factor: 1
+
+store_gateway:
+  sharding_ring:
+    replication_factor: 1
+
+blocks_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/tsdb
+  tsdb:
+    dir: /data/ingester
+  bucket_store:
+    sync_dir: /data/tsdb-sync
+
+compactor:
+  data_dir: /data/compactor
+  sharding_ring:
+    kvstore:
+      store: memberlist
+
+limits:
+  # Keep metric blocks for 90 days
+  compactor_blocks_retention_period: 90d
+  max_global_series_per_user: 150000
+  ingestion_rate: 100000
+  ingestion_burst_size: 200000
+
+memberlist:
+  join_members: []
+
+activity_tracker:
+  filepath: /data/metrics-activity.log
